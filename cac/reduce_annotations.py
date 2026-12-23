@@ -37,7 +37,7 @@ class AnnotationReducer:
     """
     
     def __init__(self, input_extracted_csv, media_dir, output_dir,
-                 epsilon=70, cluster_plot_flag=False, cluster_size=3, big_box_threshold=0.3):
+                 epsilon=70, cluster_plot_flag=False, cluster_size=3, big_box_threshold=0.3, classes=None):
         """
         Initialize the AnnotationReducer with the specified parameters.
         
@@ -50,6 +50,7 @@ class AnnotationReducer:
             cluster_plot_flag (bool, optional): Whether the cluster plots should be saved
             cluster_size (int or float, optional): The minimum size of a cluster
             big_box_threshold (float, optional): The percent overlap of two boxes to consider one a 'big-boxer'
+            classes (list, optional): The class labels, in order; by default, the order they appear in the csv
         """
         self.input_extracted_csv = input_extracted_csv
         self.media_dir = media_dir
@@ -58,6 +59,10 @@ class AnnotationReducer:
         self.cluster_plot_flag = cluster_plot_flag
         self.cluster_size = cluster_size
         self.big_box_threshold = big_box_threshold
+        self.classes = classes
+        
+        # Annotations to be written to each output CSV file
+        self.tables = {}
         
         # Timestamp for all files created in this run
         self.timestamp = self.get_now()
@@ -90,6 +95,8 @@ class AnnotationReducer:
                 'retired', 
                 'user_id',
                 'Unnamed: 0',
+                'label_recovered',
+                'label_confidence',
             ]
             df = df.drop(columns=[col for col in cols_to_drop if col in df.columns])
 
@@ -97,14 +104,23 @@ class AnnotationReducer:
             df['Subject ID'] = df['Subject ID'].astype(int)
             
             # Get class labels
-            self.classes = df['label'].unique().tolist()
+            labels = df['label'].unique().tolist()
+            if self.classes is None:
+                self.classes = labels
+            elif set(labels) - set(self.classes):
+                raise Exception(f"Labels not in the provided classes: {set(labels) - set(self.classes)}")
             
             # Group by Media ID
             media_groups = df.groupby("Media ID")
             
             # Process each media ID
-            for media_id, media_id_df in tqdm(media_groups, desc="Processing Media IDs", unit="media"):
-                self._process_media_id(media_id, media_id_df)
+            try:
+                for media_id, media_id_df in tqdm(media_groups, desc="Processing Media IDs", unit="media"):
+                    self._process_media_id(media_id, media_id_df)
+            finally:
+                # Save whatever was processed, with the columns aligned
+                for output_csv, tables in self.tables.items():
+                    pd.concat(tables, ignore_index=True).to_csv(output_csv, index=False)
                         
             print("Processing complete!")
             return True
@@ -520,7 +536,9 @@ class AnnotationReducer:
 
     def _save_to_csv(self, output_csv, annotations):
         """
-        Save annotations to a CSV file.
+        Collect annotations to be saved to a CSV file, once all have been processed.
+
+        The columns (and their order) differ between images, so they can't be appended to the file directly.
         
         Args:
             output_csv: Filepath for the output CSV file
@@ -530,11 +548,7 @@ class AnnotationReducer:
         if annotations is None:
             return
         
-        # Save the annotations to a csv file
-        if os.path.isfile(output_csv):
-            annotations.to_csv(output_csv, mode='a', header=False, index=False)
-        else:
-            annotations.to_csv(output_csv, index=False)
+        self.tables.setdefault(output_csv, []).append(annotations)
 
     def get_now(self):
         """
@@ -769,7 +783,15 @@ def main():
                         default=0.3,
                         help="The percent of overlap required to consider it a 'big boxer'")
 
+    parser.add_argument("--classes_txt", type=str, default=None,
+                        help="A classes.txt from another season, to use the same classes in the same order")
+
     args = parser.parse_args()
+
+    classes = None
+    if args.classes_txt:
+        with open(args.classes_txt, "r") as file:
+            classes = file.read().split()
 
     # Create an instance of the AnnotationReducer class
     reducer = AnnotationReducer(
@@ -780,6 +802,7 @@ def main():
         cluster_plot_flag=args.cluster_plot_flag,
         cluster_size=args.cluster_size,
         big_box_threshold=args.big_box_threshold,
+        classes=classes,
     )
     
     print("Input CSV:", args.input_extracted_csv)

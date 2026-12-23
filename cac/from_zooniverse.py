@@ -10,6 +10,8 @@ from datetime import datetime
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 
+from assign_species import assign_species
+
 
 # ----------------------------------------------------------------------------------------------------------------------
 # Classes
@@ -100,12 +102,21 @@ class ZooniverseProcessor:
         if True:
             df = df[~df['user_name'].isin(['jparks1522'])]
 
+        # Count each person once per image: keep a user's latest classification that has boxes. Only for users
+        # that were signed in, as the others are identified by IP address, which multiple people can share
+        candidates = df[df['user_id'].notna() & df['annotations'].str.contains('"width"')].sort_values('created_at')
+        repeats = candidates[candidates.duplicated(['user_name', 'subject_ids'], keep='last')].index
+        df = df.drop(repeats)
+        print(f"Repeat classifications dropped: {len(repeats)}")
+
         # Loop through the dataframe annotations, and restructure it
         clean_df = []
 
         # Truncate counter
         truncate_counter = 0
         point_counter = 0
+        # Each subject's classifications as (picks, rows, unknown), to recover the species of boxes when unknown
+        subject_picks = {}
 
         for i, r in tqdm(df.iterrows(), total=len(df), desc="Cleaning Data"):
 
@@ -128,45 +139,48 @@ class ZooniverseProcessor:
             # Get all but the last one, since last is NULL
             annotations = json.loads(r['annotations'])[:-1]
 
+            # Since 2025-04-15 Zooniverse records boxes by their center, and repeats a single list containing
+            # all of the user's boxes under every species they chose. Use the list once; which species each
+            # box belongs to is recovered afterwards, using the other classifications of the subject.
+            shared = any('x_center' in bbox for a in annotations if a['task'] == 'T0' for bbox in a['value'])
+            if shared:
+                picks = [[c['choice'] for c in a['value']] for a in annotations if a['task'] == 'T1']
+                annotations = annotations[:3]
+
             for i in range(0, len(annotations), 3):
 
                 try:
                     # Access three elements at a time
                     t2, t1, t0 = annotations[i: i + 3]
+                    first_row = len(clean_df)
 
                     # Loop through individual annotations in t0
                     for bbox in t0['value']:
 
-                        x = bbox['x']
-                        y = bbox['y']
                         w = bbox['width']
                         h = bbox['height']
+
+                        if 'x_center' in bbox:
+                            x = bbox['x_center'] - w / 2
+                            y = bbox['y_center'] - h / 2
+                        else:
+                            x = bbox['x']
+                            y = bbox['y']
 
                         image_width = subject_data['Width']
                         image_height = subject_data['Height']
 
-                        # Checks if right corners of bounding box are outside the image width
-                        if x + w > image_width:
-                            w = (image_width - x)
+                        # Clip the corners of the bounding box to the image
+                        x1, y1 = max(x, 0), max(y, 0)
+                        x2, y2 = min(x + w, image_width), min(y + h, image_height)
+
+                        if (x1, y1, x2, y2) != (x, y, x + w, y + h):
                             truncate_counter += 1
 
-                        # Checks if bottom corners of bounding box are outside the image width
-                        if y + h > image_height:
-                            h = (image_height - y)
-                            truncate_counter += 1
+                        x, y, w, h = x1, y1, x2 - x1, y2 - y1
 
-                        # Checks if left corners of bounding box are outside the image width
-                        if x < 0:
-                            x = 0
-                            truncate_counter += 1
-
-                        # Checks if top corners of bounding box are outside the image width
-                        if y < 0:
-                            y = 0
-                            truncate_counter += 1
-
-                        # Checks if the box is just a singular point or line
-                        if w == 0 or h == 0:
+                        # Checks if the box is just a singular point or line, or is outside of the image
+                        if w <= 0 or h <= 0:
                             point_counter += 1
                             continue
 
@@ -189,9 +203,42 @@ class ZooniverseProcessor:
                         # Add to the updated dataframe
                         clean_df.append(new_row)
 
+                    # Users can also select multiple species before drawing, for which the species is unknown too
+                    if len(clean_df) > first_row:
+                        if not shared:
+                            picks = [[c['choice'] for c in t1['value']]]
+                        subject_picks.setdefault(subject_id, []).append(
+                            (picks, range(first_row, len(clean_df)), shared or len(picks[0]) > 1))
+
                 except Exception as e:
                     # There isn't box coordinates, not sure why this happens sometimes?
                     print(f"Issue with row {i} usename '{r['user_name']}': {e}; skipping...")
+
+        print(f"Boxes truncated: {truncate_counter}, boxes dropped (no area): {point_counter}")
+
+        # Recover the species of boxes that were recorded under multiple species
+        recovered_counter = 0
+        for classifications in tqdm(subject_picks.values(), desc="Recovering Species"):
+            if not any(unknown for _, _, unknown in classifications):
+                continue
+
+            results = assign_species([
+                (picks, [(clean_df[r]['x'],
+                          clean_df[r]['y'],
+                          clean_df[r]['x'] + clean_df[r]['w'],
+                          clean_df[r]['y'] + clean_df[r]['h']) for r in rows])
+                for picks, rows, _ in classifications
+            ])
+            for (picks, rows, unknown), result in zip(classifications, results):
+                if unknown:
+                    recovered = len({s for pick in picks for s in pick}) > 1
+                    for r, (label, confidence) in zip(rows, result):
+                        clean_df[r]['label'] = label
+                        clean_df[r]['label_recovered'] = recovered
+                        clean_df[r]['label_confidence'] = confidence
+                        recovered_counter += recovered
+
+        print(f"Boxes with recovered species: {recovered_counter} of {len(clean_df)}")
 
         # Create a pandas dataframe, save it
         self.clean_df = pd.DataFrame(clean_df)
